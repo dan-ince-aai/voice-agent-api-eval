@@ -5,22 +5,24 @@ Uses AssemblyAI's Voice Agent API at wss://agents.assemblyai.com/v1/ws.
 Protocol reference: https://www.assemblyai.com/docs/voice-agents/voice-agent-api
 
 Client → Server events:
-- session.update    Configure system_prompt, greeting, voice, tools
-- input.audio       Stream PCM16 24kHz audio as base64
-- tool.result       Return tool execution result
+- session.update     Configure system_prompt, greeting, output.voice, tools
+- session.resume     Reconnect via session_id (not used here)
+- input.audio        Stream PCM16 24kHz audio as base64 ({"audio": ...})
+- tool.result        Tool result keyed by call_id; sent on reply.done
 
 Server → Client events:
-- session.ready             Session established (carries session_id)
-- input.speech.started      VAD detected user speech start
-- input.speech.stopped      VAD detected user speech end
-- transcript.user.delta     Partial user transcription
-- transcript.user           Final user transcription
-- reply.started             Agent begins formulating response
-- reply.audio               PCM16 24kHz base64 audio segment
-- transcript.agent          Agent's spoken text (interrupted flag if barge-in)
-- reply.done                Response complete (status: "completed" | "interrupted")
-- tool.call                 Server requests tool execution
-- session.error             Error message
+- session.ready              Session established (carries session_id)
+- session.updated            session.update applied
+- input.speech.started       VAD detected user speech start
+- input.speech.stopped       VAD detected user speech end
+- transcript.user.delta      Partial user transcription
+- transcript.user            Final user transcription ({"text": ...})
+- reply.started              Agent begins formulating response
+- reply.audio                PCM16 24kHz base64 audio segment ({"data": ...})
+- transcript.agent           Agent's spoken text (interrupted: bool)
+- reply.done                 Response complete (status: "interrupted" if barge-in)
+- tool.call                  {"call_id", "name", "arguments": {...}}
+- session.error              {"code", "message", ...}
 
 Usage:
     uv run multi-turn-eval run aiwf_medium_context --model voice-agent-api --pipeline voice-agent-api
@@ -87,6 +89,7 @@ class VoiceAgentService(FrameProcessor):
         self._greeting_phase = bool(greeting)
         self._greeting_done = asyncio.Event()
         self._session_id: Optional[str] = None
+        self._pending_tool_results: list = []  # send after reply.done per spec
 
         # Callbacks for pipeline coordination
         self._on_bot_started: Optional[Callable] = None
@@ -123,16 +126,17 @@ class VoiceAgentService(FrameProcessor):
     def _build_tools_payload(self) -> List[Dict]:
         """Normalize tool definitions for the Voice Agent API.
 
-        Accepts entries shaped like the OpenAI Realtime tools format (with
-        either a flat {name, description, parameters} or a wrapped
-        {type: "function", function: {...}}). Emits the flat shape.
+        Emits the Voice Agent API shape per docs:
+            {"type": "function", "name": ..., "description": ..., "parameters": ...}
+
+        Accepts inputs in either the flat form or the OpenAI chat-style
+        wrapped form ({"type": "function", "function": {...}}).
         """
         if not self._tools:
             return []
         payload = []
         for t in self._tools:
             tool = dict(t)
-            # Unwrap OpenAI chat-style {type: "function", function: {...}}
             if "function" in tool and isinstance(tool["function"], dict):
                 fn = tool["function"]
                 tool = {
@@ -140,8 +144,7 @@ class VoiceAgentService(FrameProcessor):
                     "description": fn.get("description", tool.get("description", "")),
                     "parameters": fn.get("parameters", tool.get("parameters", {})),
                 }
-            else:
-                tool.pop("type", None)
+            tool["type"] = "function"
             payload.append(tool)
         return payload
 
@@ -234,7 +237,7 @@ class VoiceAgentService(FrameProcessor):
                     logger.info("[VoiceAgent] User speech stopped — TTFB timer started")
 
                 elif event_type == "transcript.user":
-                    transcript = event.get("text") or event.get("transcript", "")
+                    transcript = event.get("text", "")
                     if transcript:
                         logger.info(f"[VoiceAgent] User transcript: {transcript[:100]}")
                         if self._on_user_transcript:
@@ -263,7 +266,7 @@ class VoiceAgentService(FrameProcessor):
                         if self._on_bot_started:
                             self._on_bot_started()
 
-                    audio_b64 = event.get("audio") or event.get("delta", "")
+                    audio_b64 = event.get("data", "")
                     if audio_b64:
                         audio_bytes = base64.b64decode(audio_b64)
                         await self.push_frame(
@@ -275,7 +278,7 @@ class VoiceAgentService(FrameProcessor):
                         )
 
                 elif event_type == "transcript.agent":
-                    text = event.get("text") or event.get("transcript", "")
+                    text = event.get("text", "")
                     if text:
                         # Final agent text for this reply (may carry interrupted flag)
                         self._current_transcript = text
@@ -298,15 +301,29 @@ class VoiceAgentService(FrameProcessor):
                         continue
 
                     logger.info(f"[VoiceAgent] Reply done (status={status})")
+
+                    # Per spec: tool.result is sent in the reply.done handler.
+                    if self._pending_tool_results:
+                        for tr in self._pending_tool_results:
+                            await self._ws.send(json.dumps(tr))
+                            logger.info(
+                                f"[VoiceAgent] Sent tool.result for call_id={tr['call_id']}"
+                            )
+                        self._pending_tool_results.clear()
+                        # Don't signal turn complete yet — wait for the follow-up
+                        # reply that uses the tool result.
+                        self._bot_speaking = False
+                        self._current_transcript = ""
+                        logger.info(
+                            "[VoiceAgent] Waiting for post-tool reply before completing turn"
+                        )
+                        continue
+
                     if self._bot_speaking or self._current_transcript:
                         await self._signal_turn_complete()
 
                 elif event_type == "tool.call":
-                    call_id = (
-                        event.get("tool_call_id")
-                        or event.get("id")
-                        or f"call_{uuid.uuid4().hex[:12]}"
-                    )
+                    call_id = event.get("call_id") or f"call_{uuid.uuid4().hex[:12]}"
                     name = event.get("name", "")
                     args = event.get("arguments", {})
                     if isinstance(args, dict):
@@ -314,7 +331,7 @@ class VoiceAgentService(FrameProcessor):
                     else:
                         arguments = str(args)
                     logger.info(
-                        f"[VoiceAgent] tool.call: {name}({arguments}) id={call_id}"
+                        f"[VoiceAgent] tool.call: {name}({arguments}) call_id={call_id}"
                     )
                     await self._handle_function_call(call_id, name, arguments)
 
@@ -403,11 +420,14 @@ class VoiceAgentService(FrameProcessor):
 
             tool_result_msg = {
                 "type": "tool.result",
-                "tool_call_id": call_id,
+                "call_id": call_id,
                 "result": result_str,
             }
-            await self._ws.send(json.dumps(tool_result_msg))
-            logger.info(f"[VoiceAgent] Sent tool.result for {name} ({call_id})")
+            self._pending_tool_results.append(tool_result_msg)
+            logger.info(
+                f"[VoiceAgent] Queued tool.result for {name} (call_id={call_id}) — "
+                "sends on reply.done"
+            )
 
         except Exception as e:
             logger.exception(f"[VoiceAgent] Error handling tool.call {name}: {e}")
