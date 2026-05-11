@@ -51,6 +51,7 @@ PIPELINE_CLASSES = {
     "realtime": "multi_turn_eval.pipelines.realtime.RealtimePipeline",
     "grok-realtime": "multi_turn_eval.pipelines.grok_realtime.GrokRealtimePipeline",
     "nova-sonic": "multi_turn_eval.pipelines.nova_sonic.NovaSonicPipeline",
+    "voice-agent-api": "multi_turn_eval.pipelines.voice_agent_api.VoiceAgentAPIPipeline",
 }
 
 
@@ -105,6 +106,9 @@ def get_pipeline_class(pipeline_type: str) -> type:
 def infer_pipeline(model: str) -> str:
     """Infer default pipeline from model name pattern."""
     m = model.lower()
+    # AssemblyAI Voice Agent API
+    if "voice-agent" in m or "voice_agent" in m or "assemblyai" in m:
+        return "voice-agent-api"
     # Grok realtime uses dedicated pipeline for xAI-specific protocol handling
     if m.startswith("grok") and "realtime" in m:
         return "grok-realtime"

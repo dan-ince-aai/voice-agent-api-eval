@@ -42,6 +42,7 @@ Speech-to-speech models:
 | ultravox-v0.7     | 293/300 | 294/300     | 298/300  | 300/300 |   97.7%  | 864ms         |  1888ms       | 2406ms     | 82ms         |
 | gpt-realtime      | 271/300 | 260/300     | 300/300  | 296/300 |   86.7%  | 1536ms        |  4672ms       | 2199ms     | 341ms        |
 | gemini-live       | 258/300 | 261/300     | 293/300  | 278/300 |   86.0%  | 2624ms        | 30000ms       | 4082ms     | 90ms         |
+| assemblyai        | 270/300 | 270/300     | 300/300  | 300/300 |   90.0%  | 294ms         |  497ms        | 315ms      | *            |
 | nova-2-sonic      | 259/300 | 219/300     | 247/300  | *       |   *      | 1280ms        |  3232ms       | 1689ms     | 79ms         |
 | grok-realtime     | 267/300 | 275/300     | 295/300  | *       |   *      | 1184ms        |  2016ms       | 1472ms     | 478ms        |
 
@@ -50,6 +51,8 @@ For speech-to-speech models, we measure voice-to-voice latency by analyzing the 
 We also include a "Turn Ok" column for these models, which counts how often the model does not respond at all when we expect it or responds with control characters, API refusals, or generic errors.
 
 The APIs for the Grok and AWS Nova 2 Sonic models are currently not production ready. The AWS model frequently emits content refusals for normal content and has an 8 minute connection limit; its context prefill often fails with errors; the Grok API often enters into an unrecoverable state during a session.
+
+> AssemblyAI results are from a single run (30 turns) using the US S2S endpoint (`speech-to-speech.us.assemblyai.com`) with the `universal-streaming` model. TTFB is measured from server-side `speech_stopped` to first `output_audio.delta`. The 3 missed tool calls (`submit_dietary_request`, `request_tech_support`, `vote_for_session`) are model behavior — the model asks for confirmation instead of calling the tool directly.
 
 ### Sample Recordings
 
@@ -115,6 +118,7 @@ export OPENAI_API_KEY=sk-...          # OpenAI Realtime (gpt-realtime)
 export GOOGLE_API_KEY=...             # Gemini Live (gemini-native-audio)
 export ULTRAVOX_API_KEY=...           # Ultravox (ultravox-v0.7)
 export XAI_API_KEY=...                # xAI Grok Realtime (grok-realtime)
+export ASSEMBLYAI_API_KEY=...         # AssemblyAI Voice Agent
 
 # AWS Nova models (text and speech-to-speech)
 export AWS_ACCESS_KEY_ID=...
@@ -148,6 +152,11 @@ uv run multi-turn-eval run aiwf_medium_context --model amazon.nova-2-sonic-v1:0 
 
 # Grok (xAI) Realtime
 uv run multi-turn-eval run aiwf_medium_context --model grok-realtime
+
+# AssemblyAI Voice Agent API (wss://agents.assemblyai.com/v1/ws) — no --service needed
+uv run multi-turn-eval run aiwf_medium_context --model voice-agent-api
+# Voice selection (defaults to "ivy"; see https://www.assemblyai.com/docs/voice-agents/voice-agent-api for the full list):
+VOICE_AGENT_VOICE=tyler uv run multi-turn-eval run aiwf_medium_context --model voice-agent-api
 
 # Debug with limited turns
 uv run multi-turn-eval run aiwf_medium_context --model gpt-4o --service openai --only-turns 0,1,2
@@ -268,6 +277,7 @@ Both benchmarks share the same 30 turns, tools, and audio files. Only the knowle
 | `text` | Synchronous text LLMs | Default for all models |
 | `realtime` | OpenAI Realtime, Gemini Live, Ultravox Realtime | `*realtime*`, `*native-audio*`, `*live*`, `*ultravox*` |
 | `nova-sonic` | AWS Nova Sonic | `*nova-sonic*`, `*nova_sonic*` |
+| `voice-agent-api` | AssemblyAI Voice Agent API (`wss://agents.assemblyai.com/v1/ws`) | `*voice-agent*`, `*assemblyai*` |
 
 ## Output Structure
 
@@ -298,6 +308,7 @@ runs/
 | `claude-sonnet-4-5` | text | anthropic |
 | `claude-haiku-4-5` | text | anthropic |
 | `amazon.nova-2-sonic-v1_0` | nova-sonic | (built-in) |
+| `voice-agent-api` | voice-agent-api | (built-in) |
 
 ## Project Structure
 
